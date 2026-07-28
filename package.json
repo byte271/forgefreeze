@@ -1,0 +1,33 @@
+{
+  "name": "forgefreeze",
+  "version": "0.1.0",
+  "description": "Archive a complete software project into one verifiable, offline file.",
+  "type": "module",
+  "bin": {
+    "forgefreeze": "./src/cli.mjs"
+  },
+  "files": [
+    "src/",
+    "docs/",
+    "README.md",
+    "CONTRIBUTING.md",
+    "SECURITY.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "check": "node --check src/cli.mjs && node --check src/cli-main.mjs && node --check src/archive.mjs && node --check src/git.mjs && node --check src/github.mjs && node --check src/viewer.mjs",
+    "test": "node --test --test-reporter=spec",
+    "test:coverage": "node --test --experimental-test-coverage"
+  },
+  "keywords": [
+    "archive",
+    "backup",
+    "git",
+    "github",
+    "offline"
+  ],
+  "license": "MIT"
+}

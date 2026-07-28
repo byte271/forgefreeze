@@ -1,0 +1,4 @@
+*.forge
+*.partial-*
+coverage/
+node_modules/
