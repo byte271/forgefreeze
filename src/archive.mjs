@@ -88,6 +88,7 @@ export async function saveArchive({
   token,
   githubBaseUrl,
   fetchImpl,
+  downloadAssets = true,
   now = () => new Date()
 }) {
   if (!source) {
@@ -111,17 +112,32 @@ export async function saveArchive({
     const entries = readHeadEntries(resolvedSource.repositoryPath);
 
     let metadata = new Map();
+    let providerObjects = [];
+    let collection = {
+      provider: "none",
+      completeness: {
+        github_metadata: {
+          status: "omitted",
+          count: 0,
+          reason: "disabled with --no-metadata"
+        }
+      }
+    };
     if (collectMetadata) {
       if (!resolvedSource.coordinates) {
         throw new Error(
           "GitHub metadata was requested, but the repository has no GitHub origin; use --no-metadata"
         );
       }
-      metadata = await collectGithubMetadata(resolvedSource.coordinates, {
+      const githubSnapshot = await collectGithubMetadata(resolvedSource.coordinates, {
         token,
         baseUrl: githubBaseUrl,
-        fetchImpl
+        fetchImpl,
+        downloadAssets
       });
+      metadata = githubSnapshot.records;
+      providerObjects = githubSnapshot.objects;
+      collection = githubSnapshot.collection;
     }
 
     createArchiveDatabase(partialPath, {
@@ -130,7 +146,9 @@ export async function saveArchive({
       git,
       bundle,
       entries,
-      metadata
+      metadata,
+      providerObjects,
+      collection
     });
 
     const verification = verifyArchive(partialPath);
@@ -170,6 +188,7 @@ export function inspectArchive(archivePath) {
     return {
       archivePath: absolutePath,
       manifest,
+      collection: parseMetadataCollection(manifest),
       counts: { entries, records, objects },
       namespaces
     };
@@ -251,7 +270,27 @@ export function verifyArchive(archivePath) {
         `manifest entry_count is ${manifest.entry_count}, but ${checked.entries} entries are stored`
       );
     }
+    if (
+      manifest.object_count !== undefined &&
+      Number(manifest.object_count) !== checked.objects
+    ) {
+      errors.push(
+        `manifest object_count is ${manifest.object_count}, but ${checked.objects} objects are stored`
+      );
+    }
+    if (manifest.object_bytes !== undefined) {
+      const actualObjectBytes = Number(
+        database.prepare("SELECT coalesce(sum(size), 0) AS size FROM objects").get().size
+      );
+      if (Number(manifest.object_bytes) !== actualObjectBytes) {
+        errors.push(
+          `manifest object_bytes is ${manifest.object_bytes}, but ${actualObjectBytes} bytes are stored`
+        );
+      }
+    }
     verifyMetadataNamespaces(database, manifest, errors);
+    verifyMetadataCollection(database, manifest, errors);
+    verifyProviderObjectReferences(database, errors);
   } catch (error) {
     errors.push(errorMessage(error));
   } finally {
@@ -320,6 +359,17 @@ export function readManifest(database) {
   );
 }
 
+function parseMetadataCollection(manifest) {
+  if (manifest.metadata_collection === undefined) {
+    return null;
+  }
+  try {
+    return JSON.parse(manifest.metadata_collection);
+  } catch {
+    return null;
+  }
+}
+
 export function assertArchiveHeader(database) {
   const applicationId = Number(database.prepare("PRAGMA application_id").get().application_id);
   const version = Number(database.prepare("PRAGMA user_version").get().user_version);
@@ -338,7 +388,19 @@ export function assertArchiveHeader(database) {
   }
 }
 
-function createArchiveDatabase(path, { now, source, git, bundle, entries, metadata }) {
+function createArchiveDatabase(
+  path,
+  {
+    now,
+    source,
+    git,
+    bundle,
+    entries,
+    metadata,
+    providerObjects,
+    collection
+  }
+) {
   const descriptor = openSync(path, "wx", 0o600);
   closeSync(descriptor);
 
@@ -365,6 +427,15 @@ function createArchiveDatabase(path, { now, source, git, bundle, entries, metada
       ["commit_count", String(git.commitCount)],
       ["ref_count", String(git.refCount)],
       ["entry_count", String(entries.length)],
+      ["object_count", String(1 + providerObjects.length)],
+      [
+        "object_bytes",
+        String(
+          bundle.size +
+            providerObjects.reduce((total, object) => total + object.data.length, 0)
+        )
+      ],
+      ["metadata_collection", canonicalJson(collection)],
       ["metadata_namespaces", canonicalJson([...metadata.keys()].sort())],
       [
         "metadata_counts",
@@ -410,6 +481,15 @@ function createArchiveDatabase(path, { now, source, git, bundle, entries, metada
         bundle.sha256,
         bundle.data
       );
+      for (const object of providerObjects) {
+        insertObject.run(
+          object.name,
+          object.mediaType,
+          object.data.length,
+          sha256(object.data),
+          object.data
+        );
+      }
       for (const entry of entries) {
         insertEntry.run(
           entry.path,
@@ -429,8 +509,8 @@ function createArchiveDatabase(path, { now, source, git, bundle, entries, metada
           insertRecord.run(
             namespace,
             recordId(record),
-            safeIntegerOrNull(record.number),
-            record.title ?? record.name ?? record.full_name ?? null,
+            recordNumber(record),
+            recordTitle(record),
             record.state ?? null,
             record.updated_at ?? record.published_at ?? record.created_at ?? null,
             sha256(Buffer.from(payload, "utf8")),
@@ -548,6 +628,109 @@ function verifyMetadataNamespaces(database, manifest, errors) {
   }
 }
 
+function verifyMetadataCollection(database, manifest, errors) {
+  if (manifest.metadata_collection === undefined) {
+    return;
+  }
+
+  let collection;
+  let counts;
+  try {
+    collection = JSON.parse(manifest.metadata_collection);
+    counts = JSON.parse(manifest.metadata_counts ?? "{}");
+  } catch {
+    errors.push("manifest metadata_collection contains invalid JSON");
+    return;
+  }
+  if (
+    collection === null ||
+    Array.isArray(collection) ||
+    typeof collection !== "object" ||
+    collection.completeness === null ||
+    Array.isArray(collection.completeness) ||
+    typeof collection.completeness !== "object"
+  ) {
+    errors.push("manifest metadata_collection must contain a completeness object");
+    return;
+  }
+
+  const allowedStatuses = new Set(["complete", "partial", "omitted", "unsupported"]);
+  for (const [namespace, status] of Object.entries(collection.completeness)) {
+    if (
+      status === null ||
+      Array.isArray(status) ||
+      typeof status !== "object" ||
+      !allowedStatuses.has(status.status) ||
+      !Number.isSafeInteger(status.count) ||
+      status.count < 0
+    ) {
+      errors.push(`manifest completeness entry is invalid: ${namespace}`);
+      continue;
+    }
+    if (status.status !== "complete" && typeof status.reason !== "string") {
+      errors.push(`manifest completeness entry needs a reason: ${namespace}`);
+    }
+    if (Object.hasOwn(counts, namespace) && counts[namespace] !== status.count) {
+      errors.push(
+        `manifest completeness count for ${namespace} is ${status.count}, expected ${counts[namespace]}`
+      );
+    }
+  }
+
+  const releaseAssets = collection.completeness.release_asset_bytes;
+  if (releaseAssets) {
+    const actualAssets = Number(
+      database
+        .prepare(
+          "SELECT count(*) AS count FROM objects WHERE name LIKE 'github/release-assets/%'"
+        )
+        .get().count
+    );
+    if (releaseAssets.count !== actualAssets) {
+      errors.push(
+        `manifest release_asset_bytes count is ${releaseAssets.count}, but ${actualAssets} asset objects are stored`
+      );
+    }
+  }
+}
+
+function verifyProviderObjectReferences(database, errors) {
+  const stored = new Set(
+    database
+      .prepare("SELECT name FROM objects WHERE name LIKE 'github/release-assets/%'")
+      .all()
+      .map((row) => row.name)
+  );
+  const referenced = new Set();
+  for (const row of database
+    .prepare("SELECT record_id, payload FROM records WHERE namespace = 'release_assets'")
+    .iterate()) {
+    let payload;
+    try {
+      payload = JSON.parse(row.payload);
+    } catch {
+      continue;
+    }
+    const objectName = payload?._forgefreeze?.object_name;
+    if (objectName === null || objectName === undefined) {
+      continue;
+    }
+    if (typeof objectName !== "string" || !objectName.startsWith("github/release-assets/")) {
+      errors.push(`release asset ${row.record_id} has an invalid object reference`);
+      continue;
+    }
+    referenced.add(objectName);
+    if (!stored.has(objectName)) {
+      errors.push(`release asset ${row.record_id} references missing object ${objectName}`);
+    }
+  }
+  for (const objectName of stored) {
+    if (!referenced.has(objectName)) {
+      errors.push(`release asset object is not referenced by metadata: ${objectName}`);
+    }
+  }
+}
+
 function verifyStoredBytes(label, row, errors) {
   if (row.data.length !== Number(row.size)) {
     errors.push(`${label} size mismatch`);
@@ -558,11 +741,38 @@ function verifyStoredBytes(label, row, errors) {
 }
 
 function recordId(record) {
-  const value = record.id ?? record.node_id ?? record.number ?? record.url;
+  const value =
+    record?._forgefreeze?.record_id ??
+    record.id ??
+    record.node_id ??
+    record.sha ??
+    record.number ??
+    record.url;
   if (value === undefined || value === null || value === "") {
     throw new Error("Provider record has no stable identifier");
   }
   return String(value);
+}
+
+function recordNumber(record) {
+  return safeIntegerOrNull(
+    record.number ??
+      record?._forgefreeze?.pull_number ??
+      record?._forgefreeze?.issue_number
+  );
+}
+
+function recordTitle(record) {
+  const value =
+    record.title ??
+    record.name ??
+    record.full_name ??
+    record.filename ??
+    record.commit?.message ??
+    (record.user?.login && record.body
+      ? `${record.user.login}: ${record.body.split(/\r?\n/, 1)[0]}`
+      : null);
+  return value === null || value === undefined ? null : String(value).slice(0, 2_000);
 }
 
 function safeIntegerOrNull(value) {

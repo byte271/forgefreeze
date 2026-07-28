@@ -61,6 +61,30 @@ test("saves, verifies, inspects, and restores a complete Git repository", async 
   assert.deepEqual(readFileSync(`${fixture.restored}/binary.dat`), Buffer.from([0, 1, 2, 3, 255]));
 });
 
+test("keeps read compatibility with v0.1 format-v1 archives", async () => {
+  const fixture = createFixtureRepository();
+  cleanup.push(fixture.root);
+  await saveArchive({
+    source: fixture.repository,
+    outputPath: fixture.archive,
+    collectMetadata: false
+  });
+
+  const database = new DatabaseSync(fixture.archive);
+  database
+    .prepare("DELETE FROM meta WHERE key IN ('object_count', 'object_bytes', 'metadata_collection')")
+    .run();
+  database
+    .prepare("UPDATE meta SET value = 'forgefreeze/0.1.0' WHERE key = 'generator'")
+    .run();
+  database.close();
+
+  const summary = inspectArchive(fixture.archive);
+  assert.equal(summary.manifest.generator, "forgefreeze/0.1.0");
+  assert.equal(summary.collection, null);
+  assert.equal(verifyArchive(fixture.archive).valid, true);
+});
+
 test("detects data corruption instead of silently opening an archive", async () => {
   const fixture = createFixtureRepository();
   cleanup.push(fixture.root);
@@ -207,6 +231,14 @@ test("stores strict provider metadata and records completed empty namespaces", a
     [
       "https://api.github.test/repos/byte271/project/releases?per_page=100",
       []
+    ],
+    [
+      "https://api.github.test/repos/byte271/project/issues/comments?per_page=100",
+      []
+    ],
+    [
+      "https://api.github.test/repos/byte271/project/pulls/comments?per_page=100",
+      []
     ]
   ]);
   const fetchImpl = async (url) => {
@@ -226,11 +258,93 @@ test("stores strict provider metadata and records completed empty namespaces", a
   assert.equal(summary.counts.records, 2);
   assert.equal(
     summary.manifest.metadata_namespaces,
-    '["issues","pulls","releases","repository"]'
+    '["issue_comments","issues","pull_commits","pull_files","pull_review_comments","pull_reviews","pulls","release_assets","releases","repository"]'
   );
   assert.equal(
     summary.manifest.metadata_counts,
-    '{"issues":1,"pulls":0,"releases":0,"repository":1}'
+    '{"issue_comments":0,"issues":1,"pull_commits":0,"pull_files":0,"pull_review_comments":0,"pull_reviews":0,"pulls":0,"release_assets":0,"releases":0,"repository":1}'
+  );
+  const collection = JSON.parse(summary.manifest.metadata_collection);
+  assert.equal(collection.provider, "github");
+  assert.equal(collection.completeness.issues.status, "complete");
+  assert.equal(collection.completeness.discussions.status, "unsupported");
+  assert.equal(verifyArchive(fixture.archive).valid, true);
+});
+
+test("stores release assets as hashed objects linked from metadata", async () => {
+  const fixture = createFixtureRepository();
+  cleanup.push(fixture.root);
+  git(fixture.repository, [
+    "remote",
+    "add",
+    "origin",
+    "https://github.com/byte271/project.git"
+  ]);
+  const asset = Buffer.from("release payload\n");
+  const fetchImpl = async (url, options = {}) => {
+    const parsed = new URL(url);
+    const path = `${parsed.pathname}${parsed.search}`;
+    if (path === "/repos/byte271/project") {
+      return Response.json({ id: 1, full_name: "byte271/project" });
+    }
+    if (path === "/repos/byte271/project/releases?per_page=100") {
+      return Response.json([
+        {
+          id: 20,
+          tag_name: "v2",
+          name: "v2"
+        }
+      ]);
+    }
+    if (path === "/repos/byte271/project/releases/20/assets?per_page=100") {
+      return Response.json([
+        {
+          id: 21,
+          name: "project.tgz",
+          size: asset.length,
+          content_type: "application/gzip",
+          url: "https://api.github.test/assets/21"
+        }
+      ]);
+    }
+    if (path === "/assets/21") {
+      assert.equal(options.headers.Accept, "application/octet-stream");
+      return new Response(asset, {
+        headers: { "Content-Type": "application/octet-stream" }
+      });
+    }
+    return Response.json([]);
+  };
+
+  const summary = await saveArchive({
+    source: fixture.repository,
+    outputPath: fixture.archive,
+    githubBaseUrl: "https://api.github.test",
+    fetchImpl
+  });
+  assert.equal(summary.counts.objects, 2);
+  assert.equal(summary.counts.records, 3);
+  assert.equal(summary.manifest.object_count, "2");
+
+  const database = new DatabaseSync(fixture.archive, { readOnly: true });
+  const object = database
+    .prepare(
+      "SELECT media_type, data FROM objects WHERE name = 'github/release-assets/21/project.tgz'"
+    )
+    .get();
+  const releaseAsset = JSON.parse(
+    database
+      .prepare(
+        "SELECT payload FROM records WHERE namespace = 'release_assets' AND record_id = '20:21'"
+      )
+      .get().payload
+  );
+  database.close();
+  assert.equal(object.media_type, "application/gzip");
+  assert.deepEqual(Buffer.from(object.data), asset);
+  assert.equal(
+    releaseAsset._forgefreeze.object_name,
+    "github/release-assets/21/project.tgz"
   );
   assert.equal(verifyArchive(fixture.archive).valid, true);
 });

@@ -9,7 +9,7 @@ import {
 import { startViewer } from "./viewer.mjs";
 import { errorMessage, parseNonNegativeInteger } from "./util.mjs";
 
-const VERSION = "0.1.0";
+const VERSION = "0.2.0";
 
 export async function runCli(
   argv,
@@ -54,12 +54,15 @@ async function saveCommand(args, stdout) {
   let source;
   let outputPath;
   let collectMetadata = true;
+  let downloadAssets = true;
   let force = false;
 
   for (let index = 0; index < args.length; index += 1) {
     const argument = args[index];
     if (argument === "--no-metadata") {
       collectMetadata = false;
+    } else if (argument === "--no-assets") {
+      downloadAssets = false;
     } else if (argument === "--force") {
       force = true;
     } else if (argument === "--output" || argument === "-o") {
@@ -81,14 +84,19 @@ async function saveCommand(args, stdout) {
     source,
     outputPath,
     collectMetadata,
+    downloadAssets,
     force
   });
   stdout.write(`Created ${summary.archivePath}\n`);
   stdout.write(
     `${formatNumber(summary.counts.entries)} files · ` +
       `${formatNumber(summary.counts.records)} metadata records · ` +
+      `${formatNumber(summary.counts.objects - 1)} release assets · ` +
       `${summary.manifest.commit_count} commits\n`
   );
+  for (const note of collectionNotes(summary.collection)) {
+    stdout.write(`Scope note: ${note}\n`);
+  }
   return 0;
 }
 
@@ -241,7 +249,22 @@ function formatSummary(summary) {
   for (const item of namespaces) {
     lines.push(`    ${item.namespace}: ${formatNumber(item.count)}`);
   }
+  for (const note of collectionNotes(summary.collection)) {
+    lines.push(`  Scope:    ${note}`);
+  }
   return `${lines.join("\n")}\n`;
+}
+
+function collectionNotes(collection) {
+  if (!collection?.completeness) {
+    return [];
+  }
+  return Object.entries(collection.completeness)
+    .filter(([, value]) => value.status !== "complete")
+    .map(
+      ([name, value]) =>
+        `${name} is ${value.status}${value.reason ? ` — ${value.reason}` : ""}`
+    );
 }
 
 function formatNumber(value) {
@@ -261,6 +284,7 @@ Usage:
 Save options:
   -o, --output <file>  Output .forge path
       --no-metadata    Store Git data only
+      --no-assets      Store release-asset metadata without asset bytes
       --force          Replace an existing output
 
 Open options:

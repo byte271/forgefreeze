@@ -1,6 +1,6 @@
 {
   "name": "forgefreeze",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Archive a complete software project into one verifiable, offline file.",
   "type": "module",
   "bin": {
@@ -12,6 +12,7 @@
     "README.md",
     "CONTRIBUTING.md",
     "SECURITY.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "engines": {

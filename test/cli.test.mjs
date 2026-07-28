@@ -57,6 +57,28 @@ test("uses exit code 2 for invalid command syntax", async () => {
   assert.match(errors.text(), /Unknown command/);
 });
 
+test("reports the v0.2 release and documents asset controls", async () => {
+  const version = capture();
+  assert.equal(
+    await runCli(["--version"], {
+      stdout: version.stream,
+      stderr: capture().stream
+    }),
+    0
+  );
+  assert.equal(version.text(), "forgefreeze 0.2.0\n");
+
+  const help = capture();
+  assert.equal(
+    await runCli(["--help"], {
+      stdout: help.stream,
+      stderr: capture().stream
+    }),
+    0
+  );
+  assert.match(help.text(), /--no-assets/);
+});
+
 function capture() {
   const chunks = [];
   return {

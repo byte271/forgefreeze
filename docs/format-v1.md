@@ -32,10 +32,22 @@ String key/value manifest. Required keys:
 `metadata_namespaces` records which provider collections completed, including
 empty collections. `metadata_counts` records the exact row count for each one.
 
+Writers from ForgeFreeze 0.2.0 also store:
+
+- `object_count`: exact number of rows in `objects`;
+- `object_bytes`: exact sum of byte sizes in `objects`;
+- `metadata_collection`: canonical JSON describing the provider, API version,
+  and per-collection completeness.
+
+The allowed completeness statuses are `complete`, `partial`, `omitted`, and
+`unsupported`. Every status has a stored row/object count. Any non-complete
+status also has a human-readable reason.
+
 ### `objects`
 
 Large named objects. Version 1 requires `repository.bundle`, a Git bundle
-created with `--all`.
+created with `--all`. ForgeFreeze 0.2.0 also stores downloaded release assets
+under `github/release-assets/<asset-id>/<filename>`.
 
 Each row records media type, byte size, SHA-256, and raw bytes.
 
@@ -56,8 +68,18 @@ Canonical JSON provider records. The composite primary key is
 
 - `repository`
 - `issues`
+- `issue_comments`
 - `pulls`
+- `pull_reviews`
+- `pull_review_comments`
+- `pull_commits`
+- `pull_files`
 - `releases`
+- `release_assets`
+
+Provider payloads are retained as canonical JSON. Derived relational fields
+needed for stable IDs, pull/issue association, and object references live under
+the reserved `_forgefreeze` key.
 
 The payload SHA-256 covers the exact UTF-8 bytes stored in `payload`.
 
@@ -65,6 +87,9 @@ The payload SHA-256 covers the exact UTF-8 bytes stored in `payload`.
 
 Readers must run `PRAGMA integrity_check`, validate required manifest values,
 and recompute SHA-256 for every row in `objects`, `entries`, and `records`.
+ForgeFreeze 0.2 additionally verifies declared object counts and byte totals,
+collection counts, and bidirectional links between `release_assets` records and
+their stored objects.
 
 Integrity is not publisher authenticity. A later release may attach signatures
 without altering version 1 content.
@@ -74,3 +99,6 @@ without altering version 1 content.
 New record namespaces and optional manifest keys may be added within version 1.
 Removing required fields, changing path rules, or changing digest semantics
 requires a new format version.
+
+ForgeFreeze 0.2 readers accept v0.1 archives that do not contain the new
+optional manifest keys. The v0.2 writer always emits them.

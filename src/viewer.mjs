@@ -66,6 +66,8 @@ function handleRequest(database, request, response) {
         return sendJson(response, 200, listTree(database, url.searchParams.get("q") ?? ""));
       case "/api/blob":
         return sendBlob(database, response, url.searchParams.get("path"));
+      case "/api/object":
+        return sendObject(database, response, url.searchParams.get("name"));
       case "/api/records":
         return sendJson(
           response,
@@ -99,6 +101,7 @@ function archiveSummary(database) {
     counts: {
       files: Number(database.prepare("SELECT count(*) AS count FROM entries").get().count),
       records: Number(database.prepare("SELECT count(*) AS count FROM records").get().count),
+      objects: Number(database.prepare("SELECT count(*) AS count FROM objects").get().count),
       commits: Number(manifest.commit_count ?? 0),
       refs: Number(manifest.ref_count ?? 0)
     },
@@ -154,6 +157,25 @@ function sendBlob(database, response, path) {
     return send(response, 200, "application/octet-stream", row.data);
   }
   return send(response, 200, "text/plain; charset=utf-8", row.data);
+}
+
+function sendObject(database, response, name) {
+  if (!name || !name.startsWith("github/release-assets/")) {
+    return sendJson(response, 400, { error: "Invalid downloadable object" });
+  }
+  const row = database
+    .prepare("SELECT name, media_type, data FROM objects WHERE name = ?")
+    .get(name);
+  if (!row) {
+    return sendJson(response, 404, { error: "Object not found" });
+  }
+
+  const filename = row.name.split("/").at(-1);
+  response.setHeader(
+    "Content-Disposition",
+    `attachment; filename="${safeFilename(filename)}"; filename*=UTF-8''${encodeURIComponent(filename)}`
+  );
+  return send(response, 200, row.media_type, row.data);
 }
 
 function listRecords(database, namespace, query) {
@@ -374,6 +396,16 @@ const VIEWER_HTML = String.raw`<!doctype html>
     }
     .hero h2 { margin: 0 0 8px; font-size: clamp(24px, 4vw, 38px); letter-spacing: -.045em; }
     .hero .sub { margin: 0; color: var(--muted); }
+    .scope {
+      margin: 12px 0 0;
+      padding: 11px 14px;
+      border: 1px solid var(--line);
+      border-radius: 11px;
+      color: var(--muted);
+      background: rgba(17, 21, 26, .72);
+      font-size: 12px;
+    }
+    .scope .partial { color: var(--accent-2); }
     .oid {
       margin-top: 18px;
       color: var(--accent-2);
@@ -491,6 +523,19 @@ const VIEWER_HTML = String.raw`<!doctype html>
     .record { padding: 28px; }
     .record h3 { margin: 0 0 8px; font-size: 25px; letter-spacing: -.03em; }
     .record .body { color: #c6cfda; line-height: 1.65; white-space: pre-wrap; }
+    .download {
+      display: inline-flex;
+      margin: 18px 0 4px;
+      padding: 9px 13px;
+      border: 1px solid rgba(255, 157, 61, .42);
+      border-radius: 9px;
+      color: var(--accent-2);
+      text-decoration: none;
+      background: rgba(255, 157, 61, .08);
+    }
+    details { margin-top: 24px; border-top: 1px solid var(--line); padding-top: 18px; }
+    summary { color: var(--muted); cursor: pointer; }
+    details pre { margin-top: 10px; padding: 16px; border-radius: 10px; background: #090b0e; }
     .empty { display: grid; place-items: center; min-height: 350px; padding: 30px; color: var(--muted); text-align: center; }
     @media (max-width: 900px) {
       .hero { grid-template-columns: 1fr; }
@@ -530,6 +575,7 @@ const VIEWER_HTML = String.raw`<!doctype html>
         <div class="stat"><strong id="records">—</strong><span>Records</span></div>
       </div>
     </section>
+    <div class="scope" id="scope">Reading collection completeness…</div>
 
     <div class="toolbar">
       <nav class="tabs" id="tabs"></nav>
@@ -573,24 +619,57 @@ const VIEWER_HTML = String.raw`<!doctype html>
       for (const key of ["files", "commits", "refs", "records"]) {
         $(key).textContent = formatNumber.format(state.summary.counts[key]);
       }
+      renderCompleteness(manifest);
       renderTabs();
       await selectTab("files");
     }
 
     function renderTabs() {
       const namespaces = new Set(state.summary.namespaces.map((item) => item.namespace));
+      const labels = {
+        repository: "Repository",
+        issues: "Issues",
+        issue_comments: "Issue comments",
+        pulls: "Pull requests",
+        pull_reviews: "PR reviews",
+        pull_review_comments: "Review comments",
+        pull_commits: "PR commits",
+        pull_files: "PR files",
+        releases: "Releases",
+        release_assets: "Release assets"
+      };
       const tabs = [
         ["files", "Files"],
-        ["issues", "Issues"],
-        ["pulls", "Pull requests"],
-        ["releases", "Releases"]
-      ].filter(([key]) => key === "files" || namespaces.has(key));
+        ...Object.entries(labels).filter(([key]) => namespaces.has(key))
+      ];
       $("tabs").replaceChildren(...tabs.map(([key, label]) => {
         const button = node("button", "tab" + (key === state.tab ? " active" : ""), label);
         button.type = "button";
         button.addEventListener("click", () => selectTab(key));
         return button;
       }));
+    }
+
+    function renderCompleteness(manifest) {
+      let collection;
+      try {
+        collection = JSON.parse(manifest.metadata_collection || "{}");
+      } catch {
+        $("scope").textContent = "Collection completeness is unavailable in this older archive.";
+        return;
+      }
+      const statuses = Object.entries(collection.completeness || {});
+      const limited = statuses.filter(([, value]) => value.status !== "complete");
+      if (!limited.length) {
+        $("scope").textContent = "GitHub metadata and release assets: complete for the declared v0.2 scope.";
+        return;
+      }
+      $("scope").replaceChildren(
+        node("span", "partial", "Declared limits: "),
+        document.createTextNode(
+          limited.map(([name, value]) => name + " — " + value.status + (value.reason ? " (" + value.reason + ")" : "")).join(" · ")
+        )
+      );
     }
 
     async function selectTab(tab) {
@@ -664,6 +743,16 @@ const VIEWER_HTML = String.raw`<!doctype html>
       box.append(meta);
       const body = payload.body || payload.description || "";
       box.append(node("p", "body", body || "No description was stored."));
+      const objectName = payload._forgefreeze && payload._forgefreeze.object_name;
+      if (objectName) {
+        const link = node("a", "download", "Download archived asset");
+        link.href = "/api/object?name=" + encodeURIComponent(objectName);
+        box.append(link);
+      }
+      const details = node("details");
+      details.append(node("summary", "", "Archived JSON"));
+      details.append(node("pre", "", JSON.stringify(payload, null, 2)));
+      box.append(details);
       $("detail").replaceChildren(box);
     }
 
